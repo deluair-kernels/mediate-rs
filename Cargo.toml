@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/mediate-core", "crates/mediate-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+description = "High-speed causal mediation analysis (single, sequential/parallel dual-mediator, VanderWeele 4-way decomposition, 32 GLM/survival pairings, influence-function/bootstrap inference, and Imai-Keele-Tingley sensitivity) in Pure Base Rust"
+readme = "README.md"
+keywords = ["econometrics", "causal-mediation", "vanderweele", "med4way", "medsens"]
+categories = ["science", "mathematics", "algorithms"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

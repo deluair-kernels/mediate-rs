@@ -1,0 +1,40 @@
+{
+  "repo": "mediate-rs",
+  "crate": "mediate",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:04:00Z",
+  "primary_host": "m5",
+  "workload_description": "N=50,000 Logit outcome x Linear mediator with T*M interaction, 4 covariates, 31-pt Gauss-Hermite potential outcomes, and influence-function VCE",
+  "thread_disclosure": {
+    "rust_threads": 10,
+    "python_threads": 1,
+    "host_logical_cpus": 10
+  },
+  "engines": {
+    "rust_m5": {
+      "median_ms": 547.422,
+      "scale_ms_median": 547.422,
+      "peak_rss_mib": 35.953,
+      "n_obs": 50000,
+      "threads": 10
+    },
+    "python_m5": {
+      "median_ms": 4195.07,
+      "scale_ms_median": 4195.07,
+      "peak_rss_mib": 232.656,
+      "n_obs": 50000,
+      "threads": 1
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 7.66
+  },
+  "parity": {
+    "max_abs_diff": 1.4857010233182422e-08,
+    "max_rel_diff": 1.7789765635148997e-07,
+    "linear_suite_max_diff": 2.5202062658991053e-14,
+    "logit_linear_max_diff": 5.740586131453007e-11,
+    "sequential_dual_max_diff": 1.3988810110276972e-14,
+    "weibull_ph_max_diff": 1.4857010233182422e-08
+  }
+}
