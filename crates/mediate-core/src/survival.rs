@@ -171,7 +171,12 @@ fn fit_exponential(
         }
     }
 
-    let (_log_lik, _grad, hess) = eval_state(&beta);
+    let (ll, grad, hess) = eval_state(&beta);
+    if !ll.is_finite() || grad.iter().any(|v| !v.is_finite() || v.abs() > 1e-5) {
+        return Err(MediateError::ConvergenceFailure(
+            "survival optimizer stopped away from a stationary point".into(),
+        ));
+    }
     let chol = cholesky(&hess, p)?;
     let bread_inv = cholesky_invert_with_factor(&chol, p)?;
 
@@ -334,7 +339,12 @@ fn fit_weibull_ph(
         }
     }
 
-    let (_log_lik, _grad, hess) = eval_state(&theta);
+    let (ll, grad, hess) = eval_state(&theta);
+    if !ll.is_finite() || grad.iter().any(|v| !v.is_finite() || v.abs() > 1e-5) {
+        return Err(MediateError::ConvergenceFailure(
+            "survival optimizer stopped away from a stationary point".into(),
+        ));
+    }
     let chol = cholesky(&hess, k_tot)?;
     let bread_inv = cholesky_invert_with_factor(&chol, k_tot)?;
 
@@ -502,7 +512,12 @@ fn fit_weibull_aft(
         }
     }
 
-    let (_log_lik, _grad, hess) = eval_state(&theta);
+    let (ll, grad, hess) = eval_state(&theta);
+    if !ll.is_finite() || grad.iter().any(|v| !v.is_finite() || v.abs() > 1e-5) {
+        return Err(MediateError::ConvergenceFailure(
+            "survival optimizer stopped away from a stationary point".into(),
+        ));
+    }
     let chol = cholesky(&hess, k_tot)?;
     let bread_inv = cholesky_invert_with_factor(&chol, k_tot)?;
 
@@ -605,11 +620,14 @@ fn fit_cox_ph(
         let mut s1 = vec![0.0; p];
         let mut s2 = vec![0.0; p * p];
 
+        let mut d1 = vec![0.0; p];
+        let mut d2 = vec![0.0; p * p];
+        let mut event_indices = Vec::new();
         for &(b_start, b_end) in blocks.iter().rev() {
             let mut d0 = 0.0;
-            let mut d1 = vec![0.0; p];
-            let mut d2 = vec![0.0; p * p];
-            let mut event_indices = Vec::new();
+            d1.fill(0.);
+            d2.fill(0.);
+            event_indices.clear();
 
             for &idx in order.iter().take(b_end).skip(b_start) {
                 let row = &x_full[idx * p_full + 1..(idx + 1) * p_full];
@@ -743,7 +761,12 @@ fn fit_cox_ph(
         }
     }
 
-    let (_log_lik, _grad, info) = eval_partial(&beta);
+    let (ll, grad, info) = eval_partial(&beta);
+    if !ll.is_finite() || grad.iter().any(|v| !v.is_finite() || v.abs() > 1e-5) {
+        return Err(MediateError::ConvergenceFailure(
+            "survival optimizer stopped away from a stationary point".into(),
+        ));
+    }
     let chol = cholesky(&info, p)?;
     let bread_inv = cholesky_invert_with_factor(&chol, p)?;
 

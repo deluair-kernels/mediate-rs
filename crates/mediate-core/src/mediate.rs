@@ -759,6 +759,7 @@ pub(crate) fn covariance_from_influence(
     n: usize,
     m: usize,
     clusters: Option<&[u64]>,
+    mode: VceMode,
 ) -> (Vec<f64>, Option<usize>) {
     match clusters {
         Some(cl) => {
@@ -771,7 +772,7 @@ pub(crate) fn covariance_from_influence(
                 }
             }
             let g = groups.len();
-            let scale = if g > 1 {
+            let scale = if g > 1 && matches!(mode, VceMode::InfluenceFunction | VceMode::Crv1) {
                 (g as f64) / ((g - 1) as f64)
             } else {
                 1.0
@@ -792,7 +793,7 @@ pub(crate) fn covariance_from_influence(
             (cov, Some(g))
         }
         None => {
-            let scale = if n > 1 {
+            let scale = if n > 1 && mode == VceMode::InfluenceFunction {
                 (n as f64) / ((n - 1) as f64)
             } else {
                 1.0
@@ -803,6 +804,18 @@ pub(crate) fn covariance_from_influence(
                 for j in 0..m {
                     for k in j..m {
                         cov[j * m + k] += scale * row[j] * row[k];
+                    }
+                }
+            }
+            if let VceMode::Hac(lags) = mode {
+                for lag in 1..=lags {
+                    let w = 1. - lag as f64 / (lags + 1) as f64;
+                    for (a, b) in if_mat.chunks_exact(m).skip(lag).zip(if_mat.chunks_exact(m)) {
+                        for j in 0..m {
+                            for k in j..m {
+                                cov[j * m + k] += w * (a[j] * b[k] + a[k] * b[j]);
+                            }
+                        }
                     }
                 }
             }
@@ -885,13 +898,20 @@ pub fn estimate_mediate(data: &MediationDataset, cfg: &MediateConfig) -> Result<
         None => vec![1.0 / (n as f64); n],
     };
 
-    let (med, outcome) = fit_single_mediator_and_outcome(
+    let linear = cfg.outcome_family == OutcomeFamily::Linear
+        && cfg.mediator_family == MediatorFamily::Linear;
+    cfg.vce_mode.check(n, data.clusters.as_deref(), linear)?;
+    if !cfg.m_control.is_finite() {
+        return Err(MediateError::InvalidInput("nonfinite control".into()));
+    }
+    let (mut med, mut outcome) = fit_single_mediator_and_outcome(
         data,
         cfg.outcome_family,
         cfg.mediator_family,
         cfg.interaction,
         cfg.cox_ties,
     )?;
+    crate::vce::adjust_single(cfg.vce_mode, data, cfg.interaction, &mut med, &mut outcome)?;
     let surv_horizon = resolve_survival_horizon(&outcome, &data.y, cfg.survival_horizon)?;
     let cox_ref = match &outcome {
         FittedOutcome::Survival(sf) if sf.kind == crate::survival::SurvivalKind::CoxPh => Some(sf),
@@ -914,7 +934,7 @@ pub fn estimate_mediate(data: &MediationDataset, cfg: &MediateConfig) -> Result<
         theta.push(aux);
     }
 
-    let need_obs = cfg.vce_mode == VceMode::InfluenceFunction && cfg.at_covariates.is_none();
+    let need_obs = cfg.vce_mode.uses_scores() && cfg.at_covariates.is_none();
     let alpha0 = &theta[..p_m];
     let sigma0 = if has_sigma_param { theta[p_m] } else { 0.0 };
     let beta0 = &theta[k_m..k_m + outcome.beta().len()];
@@ -944,8 +964,26 @@ pub fn estimate_mediate(data: &MediationDataset, cfg: &MediateConfig) -> Result<
     );
 
     // Build Jacobian J_pom (6 x k_tot) wrt theta via central differences on smooth counterfactual expectation
+    if pom_means.iter().any(|v| !v.is_finite()) {
+        return Err(MediateError::NumericalError(
+            "nonfinite potential outcome".into(),
+        ));
+    }
     let mut j_pom = vec![0.0; 6 * k_tot];
-    if cfg.vce_mode != VceMode::Bootstrap {
+    if linear && cfg.vce_mode != VceMode::Bootstrap {
+        crate::mediate::linear_jacobian(
+            &mut j_pom,
+            data,
+            &w_norm,
+            cfg.at_covariates.as_deref(),
+            &med.fit.beta,
+            outcome.beta(),
+            cfg.interaction,
+            cfg.t0,
+            cfg.t1,
+            cfg.m_control,
+        );
+    } else if cfg.vce_mode != VceMode::Bootstrap {
         let mut th_plus = theta.clone();
         let mut th_minus = theta.clone();
         for col in 0..k_tot {
@@ -1018,43 +1056,49 @@ pub fn estimate_mediate(data: &MediationDataset, cfg: &MediateConfig) -> Result<
     }
 
     // Compute 6x6 covariance of POMs
+    crate::vce::finite(&j_pom)?;
     let (v_pom, n_clusters) = match cfg.vce_mode {
-        VceMode::InfluenceFunction if cfg.at_covariates.is_none() => {
+        mode if mode.uses_scores() => {
             // Compute observation-level parameter influence IF_i(theta) = H^{-1} psi_i
             let mut if_pom = vec![0.0; n * 6];
             let sig_mle = med.fit.sigma2_mle;
             let sig_std = med.fit.sigma2.sqrt().max(1e-12);
             let inv_w_sum = 1.0 / w_sum;
 
+            let mut if_th = vec![0.; k_tot];
+            let sm = mode.score_scale(n, p_m);
+            let sy = mode.score_scale(n, k_y);
             for i in 0..n {
-                let s_m = &med.fit.scores[i * p_m..(i + 1) * p_m];
-                let if_m = matvec(&med.fit.bread_inv, p_m, p_m, s_m)?;
-                let s_y = &outcome.scores()[i * k_y..(i + 1) * k_y];
-                let if_y = matvec(outcome.bread_inv(), k_y, k_y, s_y)?;
-
-                let mut if_th = Vec::with_capacity(k_tot);
-                if_th.extend_from_slice(&if_m);
-                if has_sigma_param {
-                    let wi = data.weights.as_deref().map_or(1.0, |w| w[i]);
-                    let resid = data.m[i] - med.fit.mu[i];
-                    let psi_sig2 = wi * (resid * resid - sig_mle);
-                    // d(sigma)/d(sigma2) = 1 / (2 * sigma)
-                    let if_sig = (psi_sig2 * inv_w_sum) / (2.0 * sig_std);
-                    if_th.push(if_sig);
+                matvec(
+                    &med.fit.bread_inv,
+                    &med.fit.scores[i * p_m..(i + 1) * p_m],
+                    &mut if_th[..p_m],
+                    sm,
+                );
+                matvec(
+                    outcome.bread_inv(),
+                    &outcome.scores()[i * k_y..(i + 1) * k_y],
+                    &mut if_th[k_m..],
+                    sy,
+                );
+                if cfg.mediator_family == MediatorFamily::Linear {
+                    let wi = data.weights.as_deref().map_or(1., |w| w[i]);
+                    let r = data.m[i] - med.fit.mu[i];
+                    let df = n as f64 / (n - p_m) as f64;
+                    if_th[p_m] = sm * df * wi * (r * r - sig_mle) * inv_w_sum / (2. * sig_std);
                 }
-                if_th.extend_from_slice(&if_y);
-
-                let wi_n = w_norm[i];
-                let g_i = &obs_poms[i * 6..(i + 1) * 6];
-                let dst = &mut if_pom[i * 6..(i + 1) * 6];
                 for r in 0..6 {
-                    let j_row = &j_pom[r * k_tot..(r + 1) * k_tot];
-                    dst[r] = wi_n * (g_i[r] - pom_means[r]) + dot(j_row, &if_th);
+                    let empirical = if need_obs {
+                        w_norm[i] * (obs_poms[i * 6 + r] - pom_means[r])
+                    } else {
+                        0.
+                    };
+                    if_pom[i * 6 + r] = empirical + dot(&j_pom[r * k_tot..(r + 1) * k_tot], &if_th);
                 }
             }
-            covariance_from_influence(&if_pom, n, 6, data.clusters.as_deref())
+            covariance_from_influence(&if_pom, n, 6, data.clusters.as_deref(), mode)
         }
-        VceMode::InfluenceFunction | VceMode::DeltaMethod => {
+        VceMode::DeltaMethod => {
             // Conditional delta-method V_theta = block_diag(V_M, [V_sig], V_Y)
             let mut v_th = vec![0.0; k_tot * k_tot];
             let v_m = if cfg.robust_se {
@@ -1099,7 +1143,7 @@ pub fn estimate_mediate(data: &MediationDataset, cfg: &MediateConfig) -> Result<
             }
             (sandwich_aba_t(&j_pom, 6, k_tot, &v_th)?, None)
         }
-        VceMode::Bootstrap => {
+        _ => {
             let cluster_groups = group_cluster_indices(data.clusters.as_deref());
             let n_clusters_opt = cluster_groups.as_ref().map(|g| g.len());
             let reps = cfg.bootstrap_reps;
@@ -1220,10 +1264,11 @@ pub fn estimate_mediate(data: &MediationDataset, cfg: &MediateConfig) -> Result<
                 .into_iter()
                 .filter(|r| r.iter().all(|v| v.is_finite()))
                 .collect();
-            if valid.len() < 2 {
-                return Err(MediateError::ConvergenceFailure(
-                    "too few successful bootstrap replicates".to_string(),
-                ));
+            if valid.len() < 2 || valid.len() * 10 < reps * 9 {
+                return Err(MediateError::ConvergenceFailure(format!(
+                    "only {} of {reps} bootstrap fits succeeded",
+                    valid.len()
+                )));
             }
             let r_cnt = valid.len() as f64;
             let mut mean_r = [0.0; 6];
@@ -1249,6 +1294,7 @@ pub fn estimate_mediate(data: &MediationDataset, cfg: &MediateConfig) -> Result<
         }
     };
 
+    crate::vce::finite(&v_pom)?;
     // Derive effects & their covariance via delta method on V_pom (6 x 6)
     let eff_vals = derive_single_effects(&pom_means);
     let te = eff_vals[0];
@@ -1462,7 +1508,7 @@ fn fit_dual_models(
     let n = data.y.len();
     let dm1 = build_mediator_design(&data.t, &data.x, n, data.p_x);
     let p_m1 = 2 + data.p_x;
-    let m1_fit = fit_glm(
+    let mut m1_fit = fit_glm(
         mediator_to_glm(cfg.m1_family),
         &dm1,
         n,
@@ -1472,6 +1518,15 @@ fn fit_dual_models(
         None,
     )?;
 
+    if cfg.vce_mode.leverage() {
+        crate::vce::adjust(
+            cfg.vce_mode,
+            &mut m1_fit,
+            &dm1,
+            data.weights.as_deref(),
+            data.clusters.as_deref(),
+        )?;
+    }
     let (dm2, p_m2) = match cfg.pathway {
         MultiplePathway::Parallel => (dm1, p_m1),
         MultiplePathway::Sequential => {
@@ -1495,7 +1550,7 @@ fn fit_dual_models(
             (d, pm2)
         }
     };
-    let m2_fit = fit_glm(
+    let mut m2_fit = fit_glm(
         mediator_to_glm(cfg.m2_family),
         &dm2,
         n,
@@ -1528,7 +1583,7 @@ fn fit_dual_models(
             row[off..].copy_from_slice(&data.x[i * data.p_x..(i + 1) * data.p_x]);
         }
     }
-    let outcome = match outcome_kind(cfg.outcome_family) {
+    let mut outcome = match outcome_kind(cfg.outcome_family) {
         Ok(gk) => FittedOutcome::Glm(fit_glm(
             gk,
             &dy,
@@ -1560,6 +1615,24 @@ fn fit_dual_models(
         }
     };
 
+    if cfg.vce_mode.leverage() {
+        crate::vce::adjust(
+            cfg.vce_mode,
+            &mut m2_fit,
+            &dm2,
+            data.weights.as_deref(),
+            data.clusters.as_deref(),
+        )?;
+        if let FittedOutcome::Glm(fit) = &mut outcome {
+            crate::vce::adjust(
+                cfg.vce_mode,
+                fit,
+                &dy,
+                data.weights.as_deref(),
+                data.clusters.as_deref(),
+            )?;
+        }
+    }
     Ok((m1_fit, m2_fit, outcome, p_m1, p_m2))
 }
 
@@ -2015,6 +2088,16 @@ pub fn estimate_multiple_mediate(
         None => vec![1.0 / (n as f64); n],
     };
 
+    cfg.vce_mode.check(
+        n,
+        data.clusters.as_deref(),
+        cfg.outcome_family == OutcomeFamily::Linear
+            && cfg.m1_family == MediatorFamily::Linear
+            && cfg.m2_family == MediatorFamily::Linear,
+    )?;
+    if !cfg.m1_control.is_finite() || !cfg.m2_control.is_finite() {
+        return Err(MediateError::InvalidInput("nonfinite control".into()));
+    }
     let (m1_fit, m2_fit, outcome, p_m1, p_m2) = fit_dual_models(data, cfg)?;
     let surv_horizon = resolve_survival_horizon(&outcome, &data.y, cfg.survival_horizon)?;
     let cox_ref = match &outcome {
@@ -2045,7 +2128,7 @@ pub fn estimate_multiple_mediate(
         theta.push(aux);
     }
 
-    let need_obs = cfg.vce_mode == VceMode::InfluenceFunction;
+    let need_obs = cfg.vce_mode.uses_scores();
     let (pom_means, obs_poms) = eval_dual_poms_parallel(
         data,
         cfg,
@@ -2064,6 +2147,11 @@ pub fn estimate_multiple_mediate(
     );
 
     // Jacobian 8 x k_tot (needed for InfluenceFunction and DeltaMethod)
+    if pom_means.iter().any(|v| !v.is_finite()) {
+        return Err(MediateError::NumericalError(
+            "nonfinite potential outcome".into(),
+        ));
+    }
     let mut j_pom = vec![0.0; 8 * k_tot];
     if cfg.vce_mode != VceMode::Bootstrap {
         let mut th_p = theta.clone();
@@ -2117,47 +2205,54 @@ pub fn estimate_multiple_mediate(
         }
     }
 
+    crate::vce::finite(&j_pom)?;
     let v_pom = match cfg.vce_mode {
-        VceMode::InfluenceFunction => {
+        mode if mode.uses_scores() => {
             let mut if_pom = vec![0.0; n * 8];
             let inv_w_sum = 1.0 / w_sum;
             let sig1_std = m1_fit.sigma2.sqrt().max(1e-12);
             let sig2_std = m2_fit.sigma2.sqrt().max(1e-12);
 
+            let mut if_th = vec![0.; k_tot];
+            let s1 = mode.score_scale(n, p_m1);
+            let s2 = mode.score_scale(n, p_m2);
+            let sy = mode.score_scale(n, k_y);
             for i in 0..n {
-                let if_m1 = matvec(
+                matvec(
                     &m1_fit.bread_inv,
-                    p_m1,
-                    p_m1,
                     &m1_fit.scores[i * p_m1..(i + 1) * p_m1],
-                )?;
-                let if_m2 = matvec(
+                    &mut if_th[..p_m1],
+                    s1,
+                );
+                matvec(
                     &m2_fit.bread_inv,
-                    p_m2,
-                    p_m2,
                     &m2_fit.scores[i * p_m2..(i + 1) * p_m2],
-                )?;
-                let if_y = matvec(
+                    &mut if_th[k_m1..k_m1 + p_m2],
+                    s2,
+                );
+                matvec(
                     outcome.bread_inv(),
-                    k_y,
-                    k_y,
                     &outcome.scores()[i * k_y..(i + 1) * k_y],
-                )?;
-
-                let wi = data.weights.as_deref().map_or(1.0, |w| w[i]);
-                let mut if_th = Vec::with_capacity(k_tot);
-                if_th.extend_from_slice(&if_m1);
+                    &mut if_th[k_m1 + k_m2..],
+                    sy,
+                );
+                let wi = data.weights.as_deref().map_or(1., |w| w[i]);
                 if has_sig1 {
-                    let r1 = data.m1[i] - m1_fit.mu[i];
-                    if_th.push((wi * (r1 * r1 - m1_fit.sigma2_mle) * inv_w_sum) / (2.0 * sig1_std));
+                    let r = data.m1[i] - m1_fit.mu[i];
+                    if_th[p_m1] = s1 * n as f64 / (n - p_m1) as f64
+                        * wi
+                        * (r * r - m1_fit.sigma2_mle)
+                        * inv_w_sum
+                        / (2. * sig1_std);
                 }
-                if_th.extend_from_slice(&if_m2);
                 if has_sig2 {
-                    let r2 = data.m2[i] - m2_fit.mu[i];
-                    if_th.push((wi * (r2 * r2 - m2_fit.sigma2_mle) * inv_w_sum) / (2.0 * sig2_std));
+                    let r = data.m2[i] - m2_fit.mu[i];
+                    if_th[k_m1 + p_m2] = s2 * n as f64 / (n - p_m2) as f64
+                        * wi
+                        * (r * r - m2_fit.sigma2_mle)
+                        * inv_w_sum
+                        / (2. * sig2_std);
                 }
-                if_th.extend_from_slice(&if_y);
-
                 let wi_n = w_norm[i];
                 let g_i = &obs_poms[i * 8..(i + 1) * 8];
                 let dst = &mut if_pom[i * 8..(i + 1) * 8];
@@ -2166,7 +2261,7 @@ pub fn estimate_multiple_mediate(
                         + dot(&j_pom[r * k_tot..(r + 1) * k_tot], &if_th);
                 }
             }
-            covariance_from_influence(&if_pom, n, 8, data.clusters.as_deref()).0
+            covariance_from_influence(&if_pom, n, 8, data.clusters.as_deref(), mode).0
         }
         VceMode::DeltaMethod => {
             let mut v_th = vec![0.0; k_tot * k_tot];
@@ -2229,7 +2324,7 @@ pub fn estimate_multiple_mediate(
             }
             sandwich_aba_t(&j_pom, 8, k_tot, &v_th)?
         }
-        VceMode::Bootstrap => {
+        _ => {
             let cluster_groups = group_cluster_indices(data.clusters.as_deref());
             let reps = cfg.bootstrap_reps;
             let n_workers = threads.min(reps).max(1);
@@ -2349,7 +2444,7 @@ pub fn estimate_multiple_mediate(
                 .into_iter()
                 .filter(|r| r.iter().all(|v| v.is_finite()))
                 .collect();
-            if valid.len() < 2 {
+            if valid.len() < 2 || valid.len() * 10 < reps * 9 {
                 return Err(MediateError::ConvergenceFailure(
                     "too few successful bootstrap replicates in mediate multiple".to_string(),
                 ));
@@ -2378,6 +2473,7 @@ pub fn estimate_multiple_mediate(
         }
     };
 
+    crate::vce::finite(&v_pom)?;
     // Derive pathway effects from the 8 POMs
     let (eff_names, eff_vals, j_eff) = match cfg.pathway {
         MultiplePathway::Parallel => {
@@ -2819,4 +2915,61 @@ pub fn estimate_medeff(data: &MediationDataset, cfg: &MedeffConfig) -> Result<Me
         effects,
         threads_used: threads,
     })
+}
+
+/// Derivatives at the weighted covariate mean are exact for two linear models.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_jacobian(
+    jac: &mut [f64],
+    data: &MediationDataset,
+    w: &[f64],
+    at: Option<&[f64]>,
+    alpha: &[f64],
+    beta: &[f64],
+    interaction: bool,
+    t0: f64,
+    t1: f64,
+    control: f64,
+) {
+    let p = data.p_x;
+    let mut x = vec![0.; p];
+    if let Some(fixed) = at {
+        x.copy_from_slice(fixed);
+    } else if p > 0 {
+        for (row, wi) in data.x.chunks_exact(p).zip(w) {
+            for (a, b) in x.iter_mut().zip(row) {
+                *a += b * wi;
+            }
+        }
+    }
+    let k = alpha.len() + 1;
+    let m0 = alpha[0] + dot(&alpha[2..], &x);
+    let terms = [
+        (t0, Some(t0)),
+        (t1, Some(t0)),
+        (t0, Some(t1)),
+        (t1, Some(t1)),
+        (t1, None),
+        (t0, None),
+    ];
+    for (row, (t, tm)) in jac.chunks_exact_mut(k + beta.len()).zip(terms) {
+        let m = if let Some(a) = tm {
+            let slope = beta[2] + if interaction { t * beta[3] } else { 0. };
+            row[0] = slope;
+            row[1] = slope * a;
+            for (j, v) in x.iter().enumerate() {
+                row[j + 2] = v * slope;
+            }
+            m0 + alpha[1] * a
+        } else {
+            control
+        };
+        row[k] = 1.;
+        row[k + 1] = t;
+        row[k + 2] = m;
+        if interaction {
+            row[k + 3] = t * m;
+        }
+        row[k + 3 + usize::from(interaction)..].copy_from_slice(&x);
+    }
 }

@@ -117,7 +117,7 @@ pub enum SurvivalTarget {
     ExpectedTime,
     /// Survival probability `S(t_horizon | T, M, X)` at a specified time horizon.
     SurvivalProb,
-    /// Linear predictor / log-hazard scale `eta`.
+    /// Log relative hazard, including the -eta/sigma transformation for Weibull AFT.
     LogHazard,
 }
 
@@ -151,6 +151,22 @@ pub enum VceMode {
     /// Stacked GMM / observation-level influence function sandwich VCE (Stata `mediate` default).
     #[default]
     InfluenceFunction,
+    /// Unscaled stacked empirical sandwich.
+    Hc0,
+    /// Equation-wise residual degrees of freedom correction.
+    Hc1,
+    /// Linear-model residual adjustment by inverse square root of 1-h.
+    Hc2,
+    /// Linear-model residual adjustment by inverse of 1-h.
+    Hc3,
+    /// Cluster sums with G/(G-1) adjustment.
+    Crv1,
+    /// Linear-model cluster block inverse square root adjustment.
+    Crv2,
+    /// Linear-model cluster block inverse adjustment.
+    Crv3,
+    /// Bartlett HAC on ordered influence vectors, with specified maximum lag.
+    Hac(usize),
     /// Conditional delta-method VCE `J * V(theta) * J^T` (fixing sample covariates `X`).
     DeltaMethod,
     /// Parallel pairs/cluster nonparametric bootstrap via `std::thread::scope`.
@@ -164,6 +180,17 @@ impl VceMode {
             "if" | "influence" | "influence_function" | "robust" | "gmm" => {
                 Ok(Self::InfluenceFunction)
             }
+            "hc0" => Ok(Self::Hc0),
+            "hc1" => Ok(Self::Hc1),
+            "hc2" => Ok(Self::Hc2),
+            "hc3" => Ok(Self::Hc3),
+            "crv1" => Ok(Self::Crv1),
+            "crv2" => Ok(Self::Crv2),
+            "crv3" => Ok(Self::Crv3),
+            s if s.starts_with("hac:") => s[4..]
+                .parse()
+                .map(Self::Hac)
+                .map_err(|_| MediateError::InvalidInput("expected hac:<nonnegative lag>".into())),
             "delta" | "delta_method" | "analytic" => Ok(Self::DeltaMethod),
             "bootstrap" | "boot" => Ok(Self::Bootstrap),
             other => Err(MediateError::InvalidInput(format!(
@@ -281,7 +308,7 @@ impl MediationDataset {
                 "y, m, and t must have identical length".to_string(),
             ));
         }
-        if self.x.len() != n * self.p_x {
+        if n.checked_mul(self.p_x) != Some(self.x.len()) {
             return Err(MediateError::DimensionMismatch(format!(
                 "x length {} does not match n*p_x = {}*{}",
                 self.x.len(),
@@ -372,7 +399,7 @@ impl MultipleMediationDataset {
                 "y, m1, m2, and t must have identical length".to_string(),
             ));
         }
-        if self.x.len() != n * self.p_x {
+        if n.checked_mul(self.p_x) != Some(self.x.len()) {
             return Err(MediateError::DimensionMismatch(format!(
                 "x length {} does not match n*p_x = {}*{}",
                 self.x.len(),
@@ -470,7 +497,7 @@ pub(crate) fn validate_outcome_domain(
                 }
                 let mut n_events = 0usize;
                 for (i, &ei) in ev.iter().enumerate() {
-                    if (ei - 0.0).abs() > 1e-12 && (ei - 1.0).abs() > 1e-12 {
+                    if !ei.is_finite() || (ei - 0.0).abs() > 1e-12 && (ei - 1.0).abs() > 1e-12 {
                         return Err(MediateError::InvalidInput(format!(
                             "event indicator at index {i} must be 0 or 1, got {ei}"
                         )));

@@ -158,7 +158,7 @@ pub(crate) fn eval_outcome_point(
                         (-z.exp()).exp()
                     }
                 }
-                SurvivalTarget::LogHazard => eta,
+                SurvivalTarget::LogHazard => -eta / sigma,
             }
         }
         OutcomeFamily::CoxPh => {
@@ -242,20 +242,10 @@ where
     if lambda <= 1e-12 {
         return f(0.0);
     }
-    if lambda > 250.0 {
-        // High-rate Poisson accurately approximated by Normal(lambda, lambda)
-        let (nodes, weights) = gh31();
-        let sd = lambda.sqrt();
-        let mut acc = 0.0;
-        for (&z, &w) in nodes.iter().zip(weights.iter()) {
-            let m = (lambda + sd * z).max(0.0);
-            acc += w * f(m);
-        }
-        return acc;
-    }
+    // Relative probabilities avoid exp(log PMF) cancellation at large modes.
+    // Normalize after both tails have been summed.
     let m0 = lambda.floor() as usize;
-    let log_p0 = (m0 as f64) * lambda.ln() - lambda - ln_gamma((m0 + 1) as f64);
-    let p0 = log_p0.exp();
+    let p0 = 1.;
     let mut sum_w = p0;
     let mut sum_wf = p0 * f(m0 as f64);
 
@@ -272,10 +262,7 @@ where
     // Step right from m0 + 1 upwards
     let mut p_right = p0;
     let mut m_right = m0;
-    for _ in 0..1000 {
-        if p_right <= 1e-15 {
-            break;
-        }
+    while p_right > 1e-15 {
         m_right += 1;
         p_right *= lambda / (m_right as f64);
         sum_w += p_right;
@@ -320,6 +307,40 @@ pub(crate) fn eval_single_counterfactual_obs(
         );
     }
 
+    if matches!(
+        mediator_family,
+        MediatorFamily::Linear | MediatorFamily::Poisson
+    ) && outcome_family != OutcomeFamily::CoxPh
+    {
+        let slope = beta_y[2] + if interaction { t * beta_y[3] } else { 0. };
+        let intercept =
+            beta_y[0] + t * beta_y[1] + dot(&beta_y[3 + usize::from(interaction)..], x_cov);
+        if outcome_family == OutcomeFamily::Probit && mediator_family == MediatorFamily::Linear {
+            return norm_cdf((intercept + slope * mu_m) / (slope * sigma_m).hypot(1.));
+        }
+        // Work on the log scale to avoid multiplying an underflow by an overflow.
+        let log_link = match (outcome_family, surv_target) {
+            (OutcomeFamily::Poisson, _) => Some((1., 0.)),
+            (OutcomeFamily::Exponential, SurvivalTarget::ExpectedTime) => Some((-1., 0.)),
+            (OutcomeFamily::WeibullPh, SurvivalTarget::ExpectedTime) => {
+                let inv_shape = (-aux_y.clamp(-4., 4.)).exp();
+                Some((-inv_shape, ln_gamma(1. + inv_shape)))
+            }
+            (OutcomeFamily::WeibullAft, SurvivalTarget::ExpectedTime) => {
+                Some((1., ln_gamma(1. + aux_y.clamp(-4., 4.).exp())))
+            }
+            _ => None,
+        };
+        if let Some((scale, offset)) = log_link {
+            let b = scale * slope;
+            let log_mgf = if mediator_family == MediatorFamily::Linear {
+                b * mu_m + 0.5 * (b * sigma_m).powi(2)
+            } else {
+                mu_m * b.exp_m1()
+            };
+            return (offset + scale * intercept + log_mgf).exp();
+        }
+    }
     match mediator_family {
         MediatorFamily::Logit | MediatorFamily::Probit => {
             let p1 = mu_m;
@@ -351,44 +372,6 @@ pub(crate) fn eval_single_counterfactual_obs(
             p1 * y1 + p0 * y0
         }
         MediatorFamily::Linear => {
-            // Exact MGF fast path for log-linear outcomes with Linear mediator
-            if outcome_family == OutcomeFamily::Poisson
-                || (matches!(
-                    outcome_family,
-                    OutcomeFamily::Exponential
-                        | OutcomeFamily::WeibullPh
-                        | OutcomeFamily::WeibullAft
-                ) && surv_target == SurvivalTarget::ExpectedTime)
-            {
-                let gamma_m = if interaction {
-                    beta_y[2] + beta_y[3] * t
-                } else {
-                    beta_y[2]
-                };
-                let scale_m = match outcome_family {
-                    OutcomeFamily::Poisson => gamma_m,
-                    OutcomeFamily::Exponential => -gamma_m,
-                    OutcomeFamily::WeibullPh => -gamma_m / aux_y.clamp(-4.0, 4.0).exp(),
-                    OutcomeFamily::WeibullAft => gamma_m,
-                    _ => gamma_m,
-                };
-                let base_y = eval_outcome_point(
-                    outcome_family,
-                    beta_y,
-                    aux_y,
-                    cox_fit,
-                    surv_target,
-                    surv_horizon,
-                    interaction,
-                    t,
-                    mu_m,
-                    x_cov,
-                );
-                let mgf_shift = (0.5 * scale_m * scale_m * sigma_m * sigma_m)
-                    .min(20.0)
-                    .exp();
-                return base_y * mgf_shift;
-            }
             // High-accuracy 31-point Gauss-Hermite integration over M ~ N(mu_m, sigma_m^2)
             let (nodes, weights) = gh31();
             let mut acc = 0.0;
@@ -526,7 +509,7 @@ pub(crate) fn eval_dual_outcome_point(
                         (-z.exp()).exp()
                     }
                 }
-                SurvivalTarget::LogHazard => e,
+                SurvivalTarget::LogHazard => -e / sigma,
             }
         }
         OutcomeFamily::CoxPh => {

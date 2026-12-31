@@ -111,13 +111,7 @@ fn poisson_cdf(m_max: isize, lam: f64) -> f64 {
     if m_max < 0 {
         return 0.0;
     }
-    let mut pmf = (-lam).exp();
-    let mut cdf = pmf;
-    for k in 1..=(m_max as usize).min(500) {
-        pmf *= lam / (k as f64);
-        cdf += pmf;
-    }
-    cdf.clamp(0.0, 1.0)
+    crate::special::gamma_q(m_max as f64 + 1., lam)
 }
 
 /// Computes latent Gaussian residual expectation `E[Z_M | M_i, T_i, X_i]` and conditional variance
@@ -349,13 +343,22 @@ pub fn estimate_medsens(data: &MediationDataset, cfg: &MedsensConfig) -> Result<
     let unexpl_prod = (1.0 - r2_m).max(0.0) * (1.0 - r2_y).max(0.0);
 
     // Build symmetric rho grid around 0.0 with floating-point tolerance
+    if cfg.rho_max / cfg.rho_step > 1_000_000. {
+        return Err(MediateError::InvalidInput(
+            "rho grid exceeds one million steps per side".into(),
+        ));
+    }
     let steps = (cfg.rho_max / cfg.rho_step + 1e-9).floor() as isize;
     let mut rhos = Vec::with_capacity((2 * steps + 1) as usize);
     for k in -steps..=steps {
-        let r = ((k as f64) * cfg.rho_step).clamp(-0.99, 0.99);
+        let r = ((k as f64) * cfg.rho_step).clamp(-cfg.rho_max, cfg.rho_max);
         rhos.push(if r.abs() < 1e-12 { 0.0 } else { r });
     }
 
+    if steps == 0 || rhos[0] > -cfg.rho_max + 1e-12 {
+        rhos.insert(0, -cfg.rho_max);
+        rhos.push(cfg.rho_max);
+    }
     let w_sum: f64 = match data.weights.as_deref() {
         Some(w) => w.iter().sum(),
         None => n as f64,
@@ -445,7 +448,12 @@ pub fn estimate_medsens(data: &MediationDataset, cfg: &MedsensConfig) -> Result<
         let b2_avg_ols = b2 + b3 * t_avg;
         let baseline_nie_avg = alpha1 * b2_avg_ols * dt;
         let c = (b2_avg_ols * sig_m) / sig_y_ols.max(1e-15);
-        let rho_critical = (c / (1.0 + c * c).sqrt()).clamp(-0.999, 0.999);
+        let root = c / c.hypot(1.);
+        let rho_critical = if alpha1 == 0. || root.abs() > cfg.rho_max {
+            f64::NAN
+        } else {
+            root
+        };
         let r2_tilde_critical = rho_critical * rho_critical;
         let r2_star_critical = r2_tilde_critical * unexpl_prod;
 
@@ -804,6 +812,11 @@ pub fn estimate_medsens(data: &MediationDataset, cfg: &MedsensConfig) -> Result<
             }
             rho_critical = 0.5 * (lo + hi);
             break;
+        }
+    }
+    if !rho_critical.is_finite() {
+        if let Some(last) = curve.last().filter(|p| p.nie_avg.abs() < 1e-12) {
+            rho_critical = last.rho;
         }
     }
     let r2_tilde_critical = if rho_critical.is_finite() {

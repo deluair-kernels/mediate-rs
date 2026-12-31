@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Zero-dependency CLI for causal mediation analysis (mediate, mediate multiple, med4way, medeff, medsens)"
+description = "CLI for causal mediation analysis (mediate, mediate multiple, med4way, medeff, medsens)"
 
 [[bin]]
 name = "mediate"
@@ -12,3 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 mediate-core = { path = "../mediate-core" }
+csv = "1.4"

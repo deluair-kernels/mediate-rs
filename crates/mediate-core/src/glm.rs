@@ -4,7 +4,7 @@
 use crate::error::{MediateError, Result};
 use crate::linalg::{
     cholesky, cholesky_invert_with_factor, cholesky_solve_with_factor, dot, sandwich_aba_t,
-    weighted_xtx_xty,
+    weighted_qr,
 };
 use crate::special::{logistic, norm_cdf, norm_pdf};
 
@@ -133,12 +133,8 @@ pub(crate) fn fit_glm(
 
 fn fit_linear(x: &[f64], n: usize, p: usize, y: &[f64], w: &[f64], off: &[f64]) -> Result<GlmFit> {
     let y_adj: Vec<f64> = y.iter().zip(off.iter()).map(|(&yi, &oi)| yi - oi).collect();
-    let (xtx, xty) = weighted_xtx_xty(x, n, p, w, &y_adj)?;
-    let chol = cholesky(&xtx, p)?;
-    let beta = cholesky_solve_with_factor(&chol, p, &xty)?;
-    let xtx_inv = cholesky_invert_with_factor(&chol, p)?;
+    let (beta, xtx_inv) = weighted_qr(x, p, w, &y_adj)?;
 
-    let mut eta = vec![0.0; n];
     let mut mu = vec![0.0; n];
     let mut rss_w = 0.0;
     let mut w_sum = 0.0;
@@ -146,7 +142,6 @@ fn fit_linear(x: &[f64], n: usize, p: usize, y: &[f64], w: &[f64], off: &[f64]) 
     for i in 0..n {
         let row = &x[i * p..(i + 1) * p];
         let e = dot(row, &beta) + off[i];
-        eta[i] = e;
         mu[i] = e;
         let r = y[i] - e;
         rss_w += w[i] * r * r;
@@ -223,6 +218,7 @@ fn eval_glm_state(
     beta: &[f64],
 ) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut log_lik = 0.0;
+    let mut correction = 0.;
     let mut eta = vec![0.0; n];
     let mut mu = vec![0.0; n];
     let mut grad = vec![0.0; p];
@@ -275,7 +271,10 @@ fn eval_glm_state(
 
         eta[i] = e_raw;
         mu[i] = mui;
-        log_lik += wi * ll_i;
+        let d = wi * ll_i - correction;
+        let next = log_lik + d;
+        correction = (next - log_lik) - d;
+        log_lik = next;
 
         let g_s = wi * score_scalar;
         let h_w = wi * fish_w;
@@ -307,6 +306,7 @@ fn eval_glm_ll_only(
     beta: &[f64],
 ) -> f64 {
     let mut ll = 0.0;
+    let mut correction = 0.;
     for i in 0..n {
         let row = &x[i * p..(i + 1) * p];
         let e_raw = dot(row, beta) + off[i];
@@ -336,7 +336,10 @@ fn eval_glm_ll_only(
             }
             GlmKind::Linear => 0.0,
         };
-        ll += wi * lli;
+        let d = wi * lli - correction;
+        let next = ll + d;
+        correction = (next - ll) - d;
+        ll = next;
     }
     ll
 }
@@ -358,6 +361,11 @@ fn fit_nonlinear_glm(
     }
     let y_bar = wy_sum / w_sum;
 
+    if y_bar <= 0. || (kind != GlmKind::Poisson && y_bar >= 1.) {
+        return Err(MediateError::InvalidInput(
+            "response has no interior mean".into(),
+        ));
+    }
     let mut beta = vec![0.0; p];
     beta[0] = match kind {
         GlmKind::Logit => {
@@ -401,7 +409,7 @@ fn fit_nonlinear_glm(
                 cand[j] = beta[j] + alpha * step[j];
             }
             let ll_cand = eval_glm_ll_only(kind, x, n, p, y, w, off, &cand);
-            if ll_cand.is_finite() && ll_cand >= ll_cur - 1e-12 {
+            if ll_cand.is_finite() && ll_cand >= ll_cur - 8. * f64::EPSILON * (1. + ll_cur.abs()) {
                 beta = cand;
                 accepted = true;
                 break;
@@ -421,6 +429,13 @@ fn fit_nonlinear_glm(
     }
 
     let (log_lik, eta, mu, grad, info) = eval_glm_state(kind, x, n, p, y, w, off, &beta);
+    if matches!(kind, GlmKind::Logit | GlmKind::Probit)
+        && eta.iter().zip(y).all(|(e, v)| e * (v - 0.5) > 0.)
+    {
+        return Err(MediateError::ConvergenceFailure(
+            "complete separation in binary GLM".into(),
+        ));
+    }
     let final_g = grad.iter().map(|g| g.abs()).fold(0.0_f64, f64::max);
     if !converged && final_g > 1e-5 {
         return Err(MediateError::ConvergenceFailure(format!(

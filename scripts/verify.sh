@@ -17,6 +17,7 @@ echo "[2/6] Running zero-leakage and core purity checks..."
 python3 - <<'PY'
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 root = Path(".")
@@ -35,8 +36,17 @@ forbidden_hex = [
 forbidden = [bytes.fromhex(h).decode("ascii") for h in forbidden_hex]
 skip_dirs = {".git", "target", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
 leaks = []
+junk = {".status",".prompt.txt",".runner.sh",".run.log",".events.jsonl",".last.md"}
+tracked = subprocess.check_output(["git","ls-files","-z"]).decode().split("\0")
+for filename in filter(None, tracked):
+    p = Path(filename)
+    if p.name in junk or p.suffix in {".DONE",".dta",".log",".pyc"} or set(p.parts)&skip_dirs:
+        sys.exit(f"tracked runner or build artifact: {p}")
+    if p.stat().st_size > 3_000_000:
+        sys.exit(f"tracked file exceeds 3 MB: {p}")
+
 for p in root.rglob("*"):
-    if not p.is_file() or any(part in skip_dirs for part in p.parts):
+    if not p.is_file() or p.name in junk or p.suffix in {".DONE",".log",".dta"} or set(p.parts)&skip_dirs:
         continue
     try:
         txt = p.read_text(encoding="utf-8")
@@ -78,38 +88,19 @@ echo "[4/6] Running clippy (cargo clippy --workspace --all-targets -- -D warning
 cargo clippy --workspace --all-targets -- -D warnings
 
 echo "[5/6] Running release test suite (cargo test --workspace --release)..."
-cargo test --workspace --release
+cargo build --locked --release
+cargo test --locked --workspace --release
 
-echo "[6/6] Running ruff check and idempotent live parity/scale benchmarks..."
+echo "[6/6] Checking independent references, empirical parity and benchmark records..."
 uvx ruff check --no-cache benchmarks/
-TMP_RECEIPT="$(mktemp)"
-trap 'rm -f "$TMP_RECEIPT"' EXIT
-uv run --with numpy,scipy python3 benchmarks/run_benchmarks.py --check --out "$TMP_RECEIPT" >/dev/null
-python3 - "$TMP_RECEIPT" <<'PY'
-import json
-import math
-from pathlib import Path
-import sys
-
-live = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-committed = json.loads(Path("benchmarks/results.json").read_text(encoding="utf-8"))
-
-for label, data in [("live", live), ("committed", committed)]:
-    rust_ms = data["engines"]["rust_m5"]["median_ms"]
-    py_ms = data["engines"]["python_m5"]["median_ms"]
-    max_abs = data["parity"]["max_abs_diff"]
-    if not (math.isfinite(rust_ms) and rust_ms > 0 and math.isfinite(py_ms) and py_ms > 0):
-        print(f"ERROR: Invalid {label} timings in receipt", file=sys.stderr)
-        sys.exit(1)
-    if not (math.isfinite(max_abs) and max_abs <= 1e-6):
-        print(f"ERROR: {label} parity max_abs_diff={max_abs} exceeds 1e-6", file=sys.stderr)
-        sys.exit(1)
-
-print(
-    f"Live --check verified: rust_ms={live['engines']['rust_m5']['median_ms']:.3f}, "
-    f"py_ms={live['engines']['python_m5']['median_ms']:.3f}, "
-    f"max_abs_diff={live['parity']['max_abs_diff']:.3e} (benchmarks/results.json preserved)"
-)
-PY
-
+PYTHON_BIN="${PYTHON_BIN:-/tmp/sota-venv/bin/python}"
+if [[ -x "$PYTHON_BIN" ]]; then
+    python_cmd=("$PYTHON_BIN")
+else
+    python_cmd=(uv run --no-project --with numpy,scipy python)
+fi
+"${python_cmd[@]}" benchmarks/fixture_parity.py
+"${python_cmd[@]}" benchmarks/run_benchmarks.py --check
+git diff --check
+git diff --cached --check
 echo "All local verification checks passed cleanly."

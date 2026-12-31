@@ -229,13 +229,20 @@ pub fn estimate_med4way(data: &MediationDataset, cfg: &Med4WayConfig) -> Result<
         None => vec![1.0 / (n as f64); n],
     };
 
-    let (med, outcome) = fit_single_mediator_and_outcome(
+    let linear = cfg.outcome_family == OutcomeFamily::Linear
+        && cfg.mediator_family == MediatorFamily::Linear;
+    cfg.vce_mode.check(n, data.clusters.as_deref(), linear)?;
+    if !cfg.m_control.is_finite() {
+        return Err(MediateError::InvalidInput("nonfinite control".into()));
+    }
+    let (mut med, mut outcome) = fit_single_mediator_and_outcome(
         data,
         cfg.outcome_family,
         cfg.mediator_family,
         cfg.interaction,
         cfg.cox_ties,
     )?;
+    crate::vce::adjust_single(cfg.vce_mode, data, cfg.interaction, &mut med, &mut outcome)?;
     let surv_horizon = resolve_survival_horizon(&outcome, &data.y, cfg.survival_horizon)?;
     let cox_ref = match &outcome {
         crate::counterfactual::FittedOutcome::Survival(sf)
@@ -425,7 +432,7 @@ pub fn estimate_med4way(data: &MediationDataset, cfg: &Med4WayConfig) -> Result<
         theta.push(aux);
     }
 
-    let need_obs = cfg.vce_mode == VceMode::InfluenceFunction && cfg.at_covariates.is_none();
+    let need_obs = cfg.vce_mode.uses_scores() && cfg.at_covariates.is_none();
     let (pom_means, obs_poms) = eval_single_poms(
         &data.x,
         n,
@@ -449,8 +456,26 @@ pub fn estimate_med4way(data: &MediationDataset, cfg: &Med4WayConfig) -> Result<
         need_obs,
     );
 
+    if pom_means.iter().any(|v| !v.is_finite()) {
+        return Err(MediateError::NumericalError(
+            "nonfinite potential outcome".into(),
+        ));
+    }
     let mut j_pom = vec![0.0; 6 * k_tot];
-    if cfg.vce_mode != VceMode::Bootstrap {
+    if linear && cfg.vce_mode != VceMode::Bootstrap {
+        crate::mediate::linear_jacobian(
+            &mut j_pom,
+            data,
+            &w_norm,
+            cfg.at_covariates.as_deref(),
+            &med.fit.beta,
+            outcome.beta(),
+            cfg.interaction,
+            cfg.t0,
+            cfg.t1,
+            cfg.m_control,
+        );
+    } else if cfg.vce_mode != VceMode::Bootstrap {
         let mut th_p = theta.clone();
         let mut th_m = theta.clone();
         for col in 0..k_tot {
@@ -521,44 +546,48 @@ pub fn estimate_med4way(data: &MediationDataset, cfg: &Med4WayConfig) -> Result<
         }
     }
 
+    crate::vce::finite(&j_pom)?;
     let v_pom = match cfg.vce_mode {
-        VceMode::InfluenceFunction if cfg.at_covariates.is_none() => {
+        mode if mode.uses_scores() => {
             let mut if_pom = vec![0.0; n * 6];
             let sig_mle = med.fit.sigma2_mle;
             let sig_std = med.fit.sigma2.sqrt().max(1e-12);
             let inv_w_sum = 1.0 / w_sum;
+            let mut if_th = vec![0.; k_tot];
+            let sm = mode.score_scale(n, p_m);
+            let sy = mode.score_scale(n, k_y);
             for i in 0..n {
-                let if_m = matvec(
+                matvec(
                     &med.fit.bread_inv,
-                    p_m,
-                    p_m,
                     &med.fit.scores[i * p_m..(i + 1) * p_m],
-                )?;
-                let if_y = matvec(
+                    &mut if_th[..p_m],
+                    sm,
+                );
+                matvec(
                     outcome.bread_inv(),
-                    k_y,
-                    k_y,
                     &outcome.scores()[i * k_y..(i + 1) * k_y],
-                )?;
-                let mut if_th = Vec::with_capacity(k_tot);
-                if_th.extend_from_slice(&if_m);
-                if has_sig {
-                    let wi = data.weights.as_deref().map_or(1.0, |w| w[i]);
+                    &mut if_th[k_m..],
+                    sy,
+                );
+                if cfg.mediator_family == MediatorFamily::Linear {
+                    let wi = data.weights.as_deref().map_or(1., |w| w[i]);
                     let r = data.m[i] - med.fit.mu[i];
-                    if_th.push((wi * (r * r - sig_mle) * inv_w_sum) / (2.0 * sig_std));
+                    let df = n as f64 / (n - p_m) as f64;
+                    if_th[p_m] = sm * df * wi * (r * r - sig_mle) * inv_w_sum / (2. * sig_std);
                 }
-                if_th.extend_from_slice(&if_y);
-                let wi_n = w_norm[i];
-                let gi = &obs_poms[i * 6..(i + 1) * 6];
-                let dst = &mut if_pom[i * 6..(i + 1) * 6];
                 for r in 0..6 {
-                    dst[r] = wi_n * (gi[r] - pom_means[r])
-                        + dot(&j_pom[r * k_tot..(r + 1) * k_tot], &if_th);
+                    let empirical = if need_obs {
+                        w_norm[i] * (obs_poms[i * 6 + r] - pom_means[r])
+                    } else {
+                        0.
+                    };
+                    if_pom[i * 6 + r] = empirical + dot(&j_pom[r * k_tot..(r + 1) * k_tot], &if_th);
                 }
             }
-            crate::mediate::covariance_from_influence(&if_pom, n, 6, data.clusters.as_deref()).0
+            crate::mediate::covariance_from_influence(&if_pom, n, 6, data.clusters.as_deref(), mode)
+                .0
         }
-        VceMode::InfluenceFunction | VceMode::DeltaMethod => {
+        VceMode::DeltaMethod => {
             let mut v_th = vec![0.0; k_tot * k_tot];
             let vm = if cfg.robust_se {
                 &med.fit.vce_robust
@@ -599,7 +628,7 @@ pub fn estimate_med4way(data: &MediationDataset, cfg: &Med4WayConfig) -> Result<
             }
             sandwich_aba_t(&j_pom, 6, k_tot, &v_th)?
         }
-        VceMode::Bootstrap => {
+        _ => {
             let cluster_groups = group_cluster_indices(data.clusters.as_deref());
             let reps = cfg.bootstrap_reps;
             let n_workers = threads.min(reps).max(1);
@@ -713,7 +742,7 @@ pub fn estimate_med4way(data: &MediationDataset, cfg: &Med4WayConfig) -> Result<
                 .into_iter()
                 .filter(|r| r.iter().all(|v| v.is_finite()))
                 .collect();
-            if valid.len() < 2 {
+            if valid.len() < 2 || valid.len() * 10 < reps * 9 {
                 return Err(MediateError::ConvergenceFailure(
                     "too few successful bootstrap replicates in med4way".to_string(),
                 ));
@@ -742,22 +771,44 @@ pub fn estimate_med4way(data: &MediationDataset, cfg: &Med4WayConfig) -> Result<
         }
     };
 
+    crate::vce::finite(&v_pom)?;
     // Derive 12 decomposition metrics and Jacobian wrt 6 POMs [Y00, Y10, Y01, Y11, c1, c0]
     let vals12 = derive_4way_from_poms(&pom_means);
     let mut j12 = vec![0.0; 12 * 6];
-    let mut pp = pom_means;
-    let mut pm = pom_means;
-    for col in 0..6 {
-        let h = 1e-6 * (1.0 + pom_means[col].abs());
-        pp[col] = pom_means[col] + h;
-        pm[col] = pom_means[col] - h;
-        let vp = derive_4way_from_poms(&pp);
-        let vm = derive_4way_from_poms(&pm);
-        for r in 0..12 {
-            j12[r * 6 + col] = (vp[r] - vm[r]) / (2.0 * h);
+    // Additive contrasts are linear, proportions use the quotient rule.
+    let contrasts = [
+        [-1., 0., 0., 1., 0., 0.],
+        [0., 0., 0., 0., 1., -1.],
+        [-1., 1., 0., 0., -1., 1.],
+        [1., -1., -1., 1., 0., 0.],
+        [-1., 0., 1., 0., 0., 0.],
+    ];
+    for (row, contrast) in j12.as_chunks_mut::<6>().0.iter_mut().zip(contrasts) {
+        row.copy_from_slice(&contrast);
+    }
+    if vals12[0].abs() > 1e-12 {
+        for (r, (a, b)) in [
+            (1, None),
+            (2, None),
+            (3, None),
+            (4, None),
+            (3, Some(4)),
+            (2, Some(3)),
+            (0, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for col in 0..6 {
+                let extra = if r == 6 {
+                    -contrasts[1][col]
+                } else {
+                    b.map_or(0., |j: usize| contrasts[j][col])
+                };
+                j12[(5 + r) * 6 + col] =
+                    (contrasts[a][col] + extra - vals12[5 + r] * contrasts[0][col]) / vals12[0];
+            }
         }
-        pp[col] = pom_means[col];
-        pm[col] = pom_means[col];
     }
     let v12 = sandwich_aba_t(&j12, 12, 6, &v_pom)?;
     let names = [

@@ -240,7 +240,7 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
         let mut ap = a;
         let mut del = 1.0 / a;
         let mut sum = del;
-        for _ in 0..200 {
+        for _ in 0..100_000 {
             ap += 1.0;
             del *= x / ap;
             sum += del;
@@ -256,7 +256,7 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
         let mut c = 1.0 / 1e-30;
         let mut d = 1.0 / b;
         let mut h = d;
-        for i in 1..200 {
+        for i in 1..100_000 {
             let an = -(i as f64) * (i as f64 - a);
             b += 2.0;
             d = an * d + b;

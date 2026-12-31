@@ -1,9 +1,10 @@
-//! Zero-dependency CLI binary for `mediate-rs`: causal mediation (`single`, `multiple`,
+//! CLI binary for `mediate-rs`: causal mediation (`single`, `multiple`,
 //! `med4way`, `medeff`, `medsens`, and `run`/`suite` dispatch).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod input;
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
@@ -668,8 +669,9 @@ fn print_usage() {
     println!(
         "mediate 0.1.0 - Pure-Rust causal mediation engine\n\n\
          USAGE:\n\
-           mediate <COMMAND> --input <PATH> [--format json|csv] [--threads N]\n\n\
+           mediate <COMMAND> --input <PATH> [--format json|csv] [--threads N] [--columns T,M,Y,X,...] [--options JSON]\n\n\
          COMMANDS:\n\
+           linear     Interacted linear TE, PNDE, TNIE and HC0 SEs (CSV t,m,y)\n\
            single     Single-mediator potential outcomes (32 GLM/survival pairings, IF/delta/bootstrap)\n\
            multiple   Stata 19 dual-mediator pathways (parallel & sequential)\n\
            med4way    VanderWeele (2014) 4-way interaction-mediation decomposition\n\
@@ -695,9 +697,17 @@ fn run_cli() -> Result<String> {
     let mut format = OutputFormat::Json;
     let mut threads_override: Option<usize> = None;
 
+    let mut csv_args = BTreeMap::new();
     let mut idx = 2;
     while idx < args.len() {
         match args[idx].as_str() {
+            arg @ ("--columns" | "--options" | "--cluster" | "--weight" | "--event") => {
+                idx += 1;
+                let value = args.get(idx).ok_or_else(|| {
+                    MediateError::InvalidInput(format!("missing value for {arg}"))
+                })?;
+                csv_args.insert(arg, value.as_str());
+            }
             "--input" | "-i" => {
                 idx += 1;
                 if idx >= args.len() {
@@ -747,8 +757,75 @@ fn run_cli() -> Result<String> {
 
     let path = input_path
         .ok_or_else(|| MediateError::InvalidInput("--input <PATH> is required".to_string()))?;
-    let raw = fs::read_to_string(&path)?;
-    let root = JsonValue::parse(&raw)?;
+    let root = if path.to_ascii_lowercase().ends_with(".csv") {
+        let mut keys = if subcmd == "multiple" {
+            vec!["t", "m1", "m2", "y"]
+        } else {
+            vec!["t", "m", "y"]
+        };
+        let default = keys.join(",");
+        let mut names: Vec<_> = csv_args
+            .get("--columns")
+            .copied()
+            .unwrap_or(&default)
+            .split(',')
+            .map(str::trim)
+            .collect();
+        if names.len() < keys.len() {
+            return Err(MediateError::InvalidInput(format!(
+                "expected columns {default} followed by optional controls"
+            )));
+        }
+        for (arg, key) in [
+            ("--cluster", "clusters"),
+            ("--weight", "weights"),
+            ("--event", "event"),
+        ] {
+            if let Some(&name) = csv_args.get(arg) {
+                names.insert(keys.len(), name);
+                keys.push(key);
+            }
+        }
+        let cols = input::columns(&path, &names)?;
+        if subcmd == "linear" {
+            if cols.len() != 3
+                || csv_args.contains_key("--options")
+                || format != OutputFormat::Json
+                || threads_override.is_some()
+            {
+                return Err(MediateError::InvalidInput(
+                    "linear accepts only --input CSV and --columns T,M,Y".into(),
+                ));
+            }
+            let start = std::time::Instant::now();
+            let values = mediate_core::linear::linear_effects(&cols[0], &cols[1], &cols[2])?;
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            let mut obj = BTreeMap::new();
+            for (key, value) in ["TE", "PNDE", "TNIE", "SE_TE", "SE_PNDE", "SE_TNIE"]
+                .into_iter()
+                .zip(values)
+            {
+                obj.insert(key.into(), JsonValue::Number(value));
+            }
+            obj.insert("compute_ms".into(), JsonValue::Number(ms));
+            obj.insert("n_obs".into(), JsonValue::Number(cols[0].len() as f64));
+            return Ok(JsonValue::Object(obj).to_json_string(false));
+        }
+        input::request(
+            cols,
+            &keys,
+            JsonValue::parse(csv_args.get("--options").copied().unwrap_or("{}"))?,
+        )?
+    } else {
+        if !csv_args.is_empty() || subcmd == "linear" {
+            return Err(MediateError::InvalidInput(
+                "CSV options and linear require a .csv input".into(),
+            ));
+        }
+        let mut root = JsonValue::parse(&fs::read_to_string(&path)?)?;
+        input::complete_cases(&mut root)?;
+        root
+    };
 
     match subcmd {
         "single" => run_single(&root, format, threads_override),

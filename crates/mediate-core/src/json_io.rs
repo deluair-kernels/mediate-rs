@@ -29,6 +29,7 @@ impl JsonValue {
         let mut p = Parser {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         p.skip_ws();
         let val = p.parse_value()?;
@@ -108,9 +109,9 @@ impl JsonValue {
                     let x = v.as_f64().ok_or_else(|| {
                         MediateError::ParseError(format!("expected integer at array index {i}"))
                     })?;
-                    if x < 0.0 || !x.is_finite() {
+                    if !(0.0..9007199254740992.0).contains(&x) || x.fract() != 0.0 {
                         return Err(MediateError::ParseError(format!(
-                            "cluster id at index {i} must be non-negative"
+                            "cluster id at index {i} must be an exact non-negative integer below 2^53"
                         )));
                     }
                     out.push(x as u64);
@@ -223,6 +224,7 @@ fn write_escaped_str(out: &mut String, s: &str) {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -257,8 +259,19 @@ impl<'a> Parser<'a> {
             b't' => self.parse_lit(b"true", JsonValue::Bool(true)),
             b'f' => self.parse_lit(b"false", JsonValue::Bool(false)),
             b'"' => Ok(JsonValue::String(self.parse_string()?)),
-            b'[' => self.parse_array(),
-            b'{' => self.parse_object(),
+            b'[' | b'{' => {
+                if self.depth >= 128 {
+                    return Err(MediateError::ParseError("excessive JSON nesting".into()));
+                }
+                self.depth += 1;
+                let value = if b == b'[' {
+                    self.parse_array()
+                } else {
+                    self.parse_object()
+                };
+                self.depth -= 1;
+                value
+            }
             b'-' | b'0'..=b'9' => self.parse_number(),
             other => Err(MediateError::ParseError(format!(
                 "unexpected byte '{}' at {}",
@@ -414,7 +427,9 @@ impl<'a> Parser<'a> {
                 ));
             }
             let val = self.parse_value()?;
-            map.insert(key, val);
+            if map.insert(key, val).is_some() {
+                return Err(MediateError::ParseError("duplicate JSON key".into()));
+            }
             self.skip_ws();
             match self.next()? {
                 b',' => continue,
